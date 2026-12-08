@@ -1,0 +1,40 @@
+FROM alpine:3.20
+
+# Runtime libraries.
+RUN apk add --no-cache \
+	libevent \
+	libssh \
+	msgpack-c \
+	ncurses-libs \
+	openssl \
+	zlib
+
+RUN set -ex; \
+	apk add --no-cache --virtual .build-deps \
+		autoconf \
+		automake \
+		cmake \
+		g++ \
+		gcc \
+		git \
+		libevent-dev \
+		linux-headers \
+		make \
+		msgpack-c-dev \
+		ncurses-dev \
+		openssl-dev \
+		pkgconf \
+		zlib-dev \
+		libssh-dev
+
+WORKDIR /src/qmate
+
+COPY . .
+
+RUN set -ex; \
+	./build.sh release --prefix=/usr; \
+	ln -sf /src/qmate/qmate-ssh-server /usr/bin
+
+COPY docker/docker-entrypoint.sh /usr/local/bin
+
+ENTRYPOINT ["docker-entrypoint.sh"]

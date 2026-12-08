@@ -1,0 +1,15 @@
+.git
+build-out
+etc
+autom4te.cache
+.deps
+*.o
+qmate-ssh-server
+qmate-slave
+dist/
+*.tar
+docs/
+client/
+__pycache__/
+config.log
+config.status

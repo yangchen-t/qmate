@@ -1,0 +1,29 @@
+# Third-party notices
+
+qmate is a terminal-sharing server built on the tmux core, derived from
+tmate-ssh-server. It is not affiliated with the tmux or tmate projects.
+
+## Components
+
+1. **tmux** — https://github.com/tmux/tmux
+   Most files under `src/` that implement the tmux core (session/window/pane,
+   `cmd-*`, tty, screen, layout, etc.) are Copyright (c) 2007 Nicholas
+   Marriott and contributors, licensed under the **ISC** license. See the
+   header of each file and the `LICENSE` file.
+
+2. **tmate** — https://tmate.io / https://github.com/tmate-io/tmate-ssh-server
+   The `qmate-*.c`, `qmate.h`, `qmate-protocol.h` files and the daemon
+   protocol code are derived from tmate, licensed under the **MIT** license.
+
+3. **qmate-specific work** — encrypted connection codes (`qmate join`),
+   the `qmate` client, sealed config (`qmate seal`), prompt marker,
+   paste handling and related changes: licensed under the project license
+   (see `LICENSE`).
+
+4. **Other bundled resources**
+   - `logo/` — tmux logo, Copyright (c) 2015 Jason Long, ISC (see `logo/LICENSE`).
+   - `compat/` — OpenBSD/OpenSSH compatibility code, ISC/BSD (see headers).
+   - `presentations/`, `tools/`, `tmux.1`, `example_tmux.conf` — from tmux.
+
+All original copyright notices in individual source files must be preserved
+when redistributing.

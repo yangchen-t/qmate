@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""qmate 客户端：与 tmate 一样，读 ~/.qmate.conf 后一条命令发起共享。
+
+用法:
+    qmate [-c CONFIG] [host] [port] [user]
+
+配置 (~/.qmate.conf，tmux 风格):
+    set -g qmates-server-host 1.2.3.4
+    set -g qmates-server-port 2200
+    set -g qmates-server-user qmate
+    set -g qmates-server-rsa-fingerprint SHA256:...
+    set -g qmates-server-ed25519-fingerprint SHA256:...
+
+依赖: python3 标准库 + OpenSSH 客户端（无需 pip 安装任何包）
+"""
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import os
+import pty
+import select
+import signal
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+
+# ---- 内置 msgpack 编解码（仅实现 qmate 协议用到的类型，免 pip 依赖）----
+
+class _NeedMoreData(Exception):
+    pass
+
+
+def _pack_uint(n):
+    if n < 0x80:
+        return bytes([n])
+    if n < 0x100:
+        return b"\xcc" + bytes([n])
+    if n < 0x10000:
+        return b"\xcd" + struct.pack(">H", n)
+    if n < 0x100000000:
+        return b"\xce" + struct.pack(">I", n)
+    return b"\xcf" + struct.pack(">Q", n)
+
+
+def _pack_int(n):
+    if n >= 0:
+        return _pack_uint(n)
+    if n >= -32:
+        return bytes([0xE0 | (n + 32)])
+    if n >= -128:
+        return b"\xd0" + struct.pack(">b", n)
+    if n >= -32768:
+        return b"\xd1" + struct.pack(">h", n)
+    if n >= -2147483648:
+        return b"\xd2" + struct.pack(">i", n)
+    return b"\xd3" + struct.pack(">q", n)
+
+
+def _pack_str(s):
+    b = s.encode("utf-8")
+    n = len(b)
+    if n < 32:
+        return bytes([0xA0 | n]) + b
+    if n < 256:
+        return b"\xd9" + bytes([n]) + b
+    if n < 65536:
+        return b"\xda" + struct.pack(">H", n) + b
+    return b"\xdb" + struct.pack(">I", n) + b
+
+
+def _pack_bin(b):
+    n = len(b)
+    if n < 256:
+        return b"\xc4" + bytes([n]) + b
+    if n < 65536:
+        return b"\xc5" + struct.pack(">H", n) + b
+    return b"\xc6" + struct.pack(">I", n) + b
+
+
+def _packb(obj):
+    if obj is None:
+        return b"\xc0"
+    if obj is True:
+        return b"\xc3"
+    if obj is False:
+        return b"\xc2"
+    if isinstance(obj, int):
+        return _pack_int(obj)
+    if isinstance(obj, str):
+        return _pack_str(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return _pack_bin(bytes(obj))
+    if isinstance(obj, (list, tuple)):
+        out = b"".join(_packb(x) for x in obj)
+        n = len(obj)
+        if n < 16:
+            return bytes([0x90 | n]) + out
+        if n < 65536:
+            return b"\xdc" + struct.pack(">H", n) + out
+        return b"\xdd" + struct.pack(">I", n) + out
+    raise TypeError("cannot msgpack-pack %r" % type(obj))
+
+
+class Unpacker:
+    def __init__(self):
+        self.buf = bytearray()
+        self.pos = 0
+
+    def feed(self, data):
+        self.buf.extend(data)
+
+    def _read(self, n):
+        if self.pos + n > len(self.buf):
+            raise _NeedMoreData()
+        out = bytes(self.buf[self.pos:self.pos + n])
+        self.pos += n
+        return out
+
+    def _unpack_one(self):
+        c = self._read(1)[0]
+        if c <= 0x7F:
+            return c
+        if c >= 0xE0:
+            return c - 256
+        if 0xA0 <= c <= 0xBF:
+            return self._read(c & 0x1F).decode("utf-8")
+        if 0x90 <= c <= 0x9F:
+            return [self._unpack_one() for _ in range(c & 0x0F)]
+        if c == 0xC0:
+            return None
+        if c == 0xC2:
+            return False
+        if c == 0xC3:
+            return True
+        if c == 0xC4:
+            return self._read(self._read(1)[0])
+        if c == 0xC5:
+            return self._read(struct.unpack(">H", self._read(2))[0])
+        if c == 0xC6:
+            return self._read(struct.unpack(">I", self._read(4))[0])
+        if c == 0xCC:
+            return self._read(1)[0]
+        if c == 0xCD:
+            return struct.unpack(">H", self._read(2))[0]
+        if c == 0xCE:
+            return struct.unpack(">I", self._read(4))[0]
+        if c == 0xCF:
+            return struct.unpack(">Q", self._read(8))[0]
+        if c == 0xD0:
+            return struct.unpack(">b", self._read(1))[0]
+        if c == 0xD1:
+            return struct.unpack(">h", self._read(2))[0]
+        if c == 0xD2:
+            return struct.unpack(">i", self._read(4))[0]
+        if c == 0xD3:
+            return struct.unpack(">q", self._read(8))[0]
+        if c == 0xD9:
+            return self._read(self._read(1)[0]).decode("utf-8")
+        if c == 0xDA:
+            return self._read(struct.unpack(">H", self._read(2))[0]).decode("utf-8")
+        if c == 0xDB:
+            return self._read(struct.unpack(">I", self._read(4))[0]).decode("utf-8")
+        if c == 0xDC:
+            return [self._unpack_one() for _ in range(struct.unpack(">H", self._read(2))[0])]
+        if c == 0xDD:
+            return [self._unpack_one() for _ in range(struct.unpack(">I", self._read(4))[0])]
+        raise ValueError("unsupported msgpack type 0x%02x" % c)
+
+    def __iter__(self):
+        while self.pos < len(self.buf):
+            start = self.pos
+            try:
+                yield self._unpack_one()
+            except _NeedMoreData:
+                self.pos = start
+                break
+        del self.buf[:self.pos]
+        self.pos = 0
+
+
+# client -> daemon
+QMATES_OUT_HEADER = 0
+QMATES_OUT_SYNC_LAYOUT = 1
+QMATES_OUT_PTY_DATA = 2
+QMATES_OUT_STATUS = 5
+QMATES_OUT_READY = 9
+QMATES_OUT_FIN = 8
+# daemon -> client
+QMATES_IN_NOTIFY = 0
+QMATES_IN_RESIZE = 2
+QMATES_IN_SET_ENV = 4
+QMATES_IN_READY = 5
+QMATES_IN_PANE_KEY = 6
+
+VERSION = "qmate-1.0"
+# protocol 6：服务端不再对 keycode 做 -9 的旧版兼容偏移，按键映射才能对上
+PROTO = 6
+KEYC_BASE = 0x100000000000
+KEYC_MASK_MOD = 0xE00000000000  # KEYC_ESCAPE|KEYC_CTRL|KEYC_SHIFT（不含 BASE）
+
+# KEYC_BASE + enum 偏移（见 tmux.h）
+_SPECIAL_KEYS = {
+    45: b"\x7f",                 # BSPACE
+    46: b"\x1bOP", 47: b"\x1bOQ", 48: b"\x1bOR", 49: b"\x1bOS",  # F1-F4
+    58: b"\x1b[2~", 59: b"\x1b[3~",  # IC, DC
+    60: b"\x1b[H", 61: b"\x1b[F",  # HOME, END
+    62: b"\x1b[6~", 63: b"\x1b[5~",  # NPAGE, PPAGE
+    64: b"\x1b[Z",                # BTAB
+    65: b"\x1b[A", 66: b"\x1b[B", 67: b"\x1b[D", 68: b"\x1b[C",  # UP DOWN LEFT RIGHT
+}
+for _i in range(5, 13):
+    _SPECIAL_KEYS[45 + _i] = ("\x1b[%d~" % (10 + _i)).encode()  # F5-F12
+
+
+def keycode_to_bytes(key):
+    if key < 256:
+        return bytes([key])
+    base = key & ~KEYC_MASK_MOD  # 只去掉 ESCAPE/CTRL/SHIFT，保留 KEYC_BASE
+    idx = base - KEYC_BASE
+    return _SPECIAL_KEYS.get(idx, b"")
+
+
+# ---- 连接码：把 host/port/token 加密成一段不可直读的字符串，接入方用 `qmate join` 解出后连接 ----
+_QMATES_SECRET = b"qmate-share-code-v1"
+
+
+def _ks(n, nonce):
+    out = b""
+    c = 0
+    while len(out) < n:
+        out += hashlib.sha256(_QMATES_SECRET + nonce + c.to_bytes(4, "big")).digest()
+        c += 1
+    return out[:n]
+
+
+def encrypt_conn(host, port, token):
+    plain = ("%s|%d|%s" % (host, int(port), token)).encode()
+    nonce = os.urandom(8)
+    ks = _ks(len(plain), nonce)
+    ct = bytes(a ^ b for a, b in zip(plain, ks))
+    return base64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
+
+
+def decrypt_conn(code):
+    code = code + "=" * (-len(code) % 4)
+    raw = base64.urlsafe_b64decode(code)
+    nonce, ct = raw[:8], raw[8:]
+    ks = _ks(len(ct), nonce)
+    plain = bytes(a ^ b for a, b in zip(ct, ks)).decode()
+    host, port, token = plain.split("|", 2)
+    return host, int(port), token
+
+
+def load_config(path):
+    cfg = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if (len(parts) >= 3 and parts[0] in ("set", "set-option")
+                        and parts[1] in ("-g", "-s")):
+                    cfg[parts[2]] = " ".join(parts[3:])
+    except (IOError, OSError):
+        pass
+    return cfg
+
+
+def verify_host_key(host, port, cfg):
+    """用 ssh-keyscan 取服务器公钥，与配置里的 fingerprint 比对，防 MITM。
+
+    返回可直接传给 ssh 的 UserKnownHostsFile 路径；没配置 fingerprint 时
+    返回 None（此时调用方需退回 StrictHostKeyChecking=no 并给出警告）。
+    """
+    expected = {
+        "ssh-rsa": cfg.get("qmates-server-rsa-fingerprint"),
+        "ssh-ed25519": cfg.get("qmates-server-ed25519-fingerprint"),
+    }
+    expected = {k: v.strip() for k, v in expected.items() if v}
+    if not expected:
+        print("[qmate] 警告: 未配置 fingerprint，无法校验服务器身份（有 MITM 风险）",
+              file=sys.stderr)
+        return None
+
+    try:
+        scan = subprocess.check_output(
+            ["ssh-keyscan", "-T", "5", "-p", str(port), host],
+            stderr=subprocess.DEVNULL, timeout=10,
+        ).decode()
+    except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"[qmate] ssh-keyscan 失败: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    host_keys = [l for l in scan.splitlines() if l and not l.startswith("#")]
+    if not host_keys:
+        print(f"[qmate] 错误: ssh-keyscan 从 {host}:{port} 没拿到任何主机密钥", file=sys.stderr)
+        print("[qmate] 检查: 地址/端口是否指向 qmate 服务端？端口是否可达？", file=sys.stderr)
+        sys.exit(1)
+
+    matched = {}
+    actual = {}
+    for line in host_keys:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        keytype = parts[1]
+        tmp = tempfile.NamedTemporaryFile("w", delete=False, suffix=".pub")
+        tmp.write(f"{parts[1]} {parts[2]}\n")  # ssh-keygen 需要裸 key，不带 [host]:port
+        tmp.close()
+        try:
+            out = subprocess.check_output(
+                ["ssh-keygen", "-l", "-E", "sha256", "-f", tmp.name],
+                stderr=subprocess.DEVNULL,
+            ).decode()
+            fp = out.split()[1] if len(out.split()) >= 2 else ""
+        finally:
+            os.unlink(tmp.name)
+        actual[keytype] = fp
+        if keytype in expected and fp == expected[keytype]:
+            matched[keytype] = fp
+
+    missing = [k for k in expected if k not in matched]
+    if missing:
+        print("[qmate] 错误: 以下主机密钥指纹校验失败: " + ", ".join(missing), file=sys.stderr)
+        print(f"[qmate] 连接目标: {host}:{port}", file=sys.stderr)
+        for k in missing:
+            print(f"[qmate]   {k}: 配置期望 {expected[k]}", file=sys.stderr)
+            print(f"[qmate]   {k}: 实际拿到 {actual.get(k, '（服务器未提供该类型）')}", file=sys.stderr)
+        print("[qmate] 常见原因:", file=sys.stderr)
+        print("[qmate]   1. 配置里的 host/port 指错了机器（连到了别的 SSH 服务）", file=sys.stderr)
+        print("[qmate]   2. 服务端的 keys 重新生成过（fingerprint 已过期）", file=sys.stderr)
+        print("[qmate]   3. 配置里的 fingerprint 是从另一套 keys 复制的", file=sys.stderr)
+        print("[qmate] 处理: 到服务端重新取 fingerprint 更新 ~/.qmate.conf:", file=sys.stderr)
+        print("[qmate]   ssh-keyscan -p <port> <host> | ssh-keygen -lf -E sha256 -f -", file=sys.stderr)
+        sys.exit(1)
+
+    for keytype, fp in matched.items():
+        print(f"[qmate] {keytype} 指纹校验通过: {fp}", file=sys.stderr)
+
+    kh = tempfile.NamedTemporaryFile("w", delete=False, prefix="qmate-known-hosts-")
+    kh.write("\n".join(host_keys) + "\n")
+    kh.close()
+    return kh.name
+
+
+def set_winsize(fd, sx, sy):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", sy, sx, 0, 0))
+    except OSError:
+        pass
+
+
+def get_winsize(fd=0):
+    """读取终端当前大小 (sx, sy)，失败时回退 80x24。"""
+    try:
+        buf = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+        sy, sx = struct.unpack("HH", buf[:4])
+        if sx > 0 and sy > 0:
+            return sx, sy
+    except OSError:
+        pass
+    return 80, 24
+
+
+def main():
+    # qmate join <连接码>：接入方用连接码连接（码里含加密的 host/port/token）
+    if len(sys.argv) >= 2 and sys.argv[1] == "join":
+        if len(sys.argv) < 3:
+            print("usage: qmate join <连接码>", file=sys.stderr)
+            sys.exit(1)
+        host, port, token = decrypt_conn(sys.argv[2])
+        os.execvp("ssh", ["ssh", "-tt", "-p", str(port), f"{token}@{host}"])
+        return
+
+    # qmate seal <host> <port> [user]：生成加密的配置行，host/port/user 在配置文件里不落明文
+    if len(sys.argv) >= 2 and sys.argv[1] == "seal":
+        if len(sys.argv) < 4:
+            print("usage: qmate seal <host> <port> [user]", file=sys.stderr)
+            sys.exit(1)
+        u = sys.argv[4] if len(sys.argv) >= 5 else "qmate"
+        print("set -g qmates-server-sealed " + encrypt_conn(sys.argv[2], int(sys.argv[3]), u))
+        return
+
+    parser = argparse.ArgumentParser(description="发起 qmate 共享会话")
+    parser.add_argument("-c", "--config", default=os.path.expanduser("~/.qmate.conf"))
+    parser.add_argument("host", nargs="?")
+    parser.add_argument("port", nargs="?")
+    parser.add_argument("user", nargs="?")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    # 支持加密配置：qmates-server-sealed = 加密后的 host|port|user（用 `qmate seal` 生成）
+    s_host = s_port = s_user = None
+    sealed = cfg.get("qmates-server-sealed")
+    if sealed:
+        try:
+            s_host, s_port, s_user = decrypt_conn(sealed)
+        except Exception:
+            s_host = s_port = s_user = None
+    host = args.host or s_host or cfg.get("qmates-server-host", "127.0.0.1")
+    port = args.port or (str(s_port) if s_port is not None else None) or cfg.get("qmates-server-port", "2200")
+    user = args.user or s_user or cfg.get("qmates-server-user", "qmate")
+    version = cfg.get("qmates-server-version", VERSION)
+
+    known_hosts = verify_host_key(host, port, cfg)
+    if known_hosts:
+        hostkey_opts = [
+            "-o", f"UserKnownHostsFile={known_hosts}",
+            "-o", "StrictHostKeyChecking=yes",
+        ]
+    else:
+        hostkey_opts = [
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+        ]
+
+    cmd = [
+        "ssh", "-C", "-s", "-p", str(port),
+        *hostkey_opts,
+        "-o", "ServerAliveInterval=30",
+        f"{user}@{host}", "qmate",
+    ]
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+
+    def drain_stderr(pipe):
+        for line in pipe:
+            sys.stderr.write("[ssh] " + line.decode("utf-8", "replace"))
+    threading.Thread(target=drain_stderr, args=(proc.stderr,), daemon=True).start()
+
+    # 等 subsystem channel 建立
+    import time
+    time.sleep(0.5)
+
+    # 用发起方终端的实际大小同步布局，而不是写死 80x24
+    stdin_fd = sys.stdin.fileno()
+    sx, sy = get_winsize(stdin_fd)
+
+    def sync_layout(sx, sy):
+        proc.stdin.write(_packb([
+            QMATES_OUT_SYNC_LAYOUT, sx, sy,
+            [[0, "qmate", [[0, sx, sy, 0, 0]], 0]],
+            0,
+        ]))
+        proc.stdin.flush()
+
+    proc.stdin.write(_packb([QMATES_OUT_HEADER, PROTO, version]))
+    # protocol >= 6：必须显式发 READY，服务端才会开始接受连接
+    proc.stdin.write(_packb([QMATES_OUT_READY]))
+    # 设置共享会话顶部状态栏左侧提示（服务端 qmate_left_status）
+    proc.stdin.write(_packb([QMATES_OUT_STATUS, " qmate 共享中 ", " 输入 q 进入控制 "]))
+    sync_layout(sx, sy)
+
+    # 窗口大小变化时重新同步布局，保持 1:1
+    winch_pending = [False]
+
+    def on_winch(signum, frame):
+        winch_pending[0] = True
+    try:
+        signal.signal(signal.SIGWINCH, on_winch)
+    except (ValueError, OSError):
+        pass  # 非主线程环境不支持信号
+
+    unpacker = Unpacker()
+    master_fd = None
+    pid = None
+    old_termios = None
+
+    # ---------- 阶段 1：等待接入 ----------
+    # 不接管终端：连接串用普通 print 输出（格式干净），也不 fork shell（不会自己退出）。
+    # 直到收到接入方按键（PANE_KEY）或用户按回车，才进入阶段 2。
+    ready = False
+    pending_keys = []  # 阶段1 收到的按键，进入阶段2 后补发
+    print("[qmate] 连接串如下，发给接入方；等待接入方连入…", flush=True)
+    while True:
+        data = proc.stdout.read1(65536)
+        if not data:
+            print("[qmate] 服务端断开", flush=True)
+            proc.terminate()
+            return
+        unpacker.feed(data)
+        enter = False
+        for msg in unpacker:
+            if not isinstance(msg, list) or not msg:
+                continue
+            t = msg[0]
+            if t == QMATES_IN_NOTIFY:
+                line = msg[1]
+                m = re.search(r"ssh(?: -p(\d+))? (\S+)@(\S+)", line)
+                if m:
+                    code = encrypt_conn(m.group(3), int(m.group(1) or 22), m.group(2))
+                    prefix = line[:m.start()].rstrip()
+                    print((prefix + " " if prefix else "") + "qmate join " + code, flush=True)
+                else:
+                    print(line, flush=True)
+            elif t == QMATES_IN_READY:
+                ready = True
+            elif t == QMATES_IN_PANE_KEY:
+                # 接入方已连入并在操作 → 自动进入共享终端
+                # 缓存这个按键，进入阶段2 后补发给 shell，避免第一次按键丢失
+                if len(msg) >= 3:
+                    pending_keys.append(keycode_to_bytes(msg[2]))
+                enter = True
+            elif t == QMATES_IN_RESIZE:
+                pass
+        if enter:
+            print("[qmate] 检测到接入方，进入共享终端…", flush=True)
+            break
+        if ready and os.isatty(stdin_fd):
+            # 让用户也能主动进入：按回车即进入共享终端
+            r, _, _ = select.select([stdin_fd], [], [], 0.2)
+            if stdin_fd in r:
+                line = sys.stdin.readline()
+                if line == "" or line in ("\n", "\r\n"):
+                    print("[qmate] 进入共享终端…", flush=True)
+                    break
+
+    # ---------- 阶段 2：共享终端 ----------
+    # 醒目提示 + 终端标题标识，避免把共享会话误当成本地终端操作
+    print("\033[7m[qmate] 正在 qmate 共享会话中，操作会同步给接入方，请谨慎\033[0m", flush=True)
+    try:
+        os.write(1, "\x1b]0;qmate 共享中\a".encode("utf-8"))
+    except OSError:
+        pass
+    # 供子 shell 在 PS1 中使用（如 ${QMATES_SHARING:+[qmate] }）
+    os.environ["QMATES_SHARING"] = "1"
+
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        shell = os.environ.get("SHELL", "/bin/sh")
+        base = os.path.basename(shell)
+        os.environ["QMATES_SHARING"] = "1"
+        # 给共享 shell 的提示符加 [qmate] 前缀：常驻可见、不占额外行、不影响光标/历史
+        try:
+            if base == "bash":
+                rc = tempfile.NamedTemporaryFile("w", delete=False, suffix=".qmate-bashrc")
+                rc.write('[ -f /etc/profile ] && . /etc/profile\n')
+                rc.write('[ -f ~/.bash_profile ] && . ~/.bash_profile\n')
+                rc.write('[ -f ~/.bashrc ] && . ~/.bashrc\n')
+                rc.write('_qmate_pp() { case "$PS1" in "[qmate] "*) ;; *) PS1="[qmate] $PS1";; esac; }\n')
+                rc.write('PROMPT_COMMAND="_qmate_pp${PROMPT_COMMAND:+; $PROMPT_COMMAND}"\n')
+                rc.close()
+                os.execv(shell, [shell, "--rcfile", rc.name, "-i"])
+            elif base == "zsh":
+                d = tempfile.mkdtemp(prefix="qmate-zsh-")
+                with open(os.path.join(d, ".zshrc"), "w") as f:
+                    f.write('[ -f ~/.zshrc ] && source ~/.zshrc\n')
+                    # p10k 的 _p9k_precmd 在末尾会把 PS1 覆盖回 p10k 格式，先移除它
+                    f.write('precmd_functions=(${precmd_functions:#_p9k_precmd})\n')
+                    # 在主题(starsship precmd)之后给 PS1 加 [qmate] 前缀，去重避免累积
+                    f.write('_qmate_pp() { [[ "$PS1" != "[qmate] "* ]] && PS1="[qmate] $PS1"; }\n')
+                    f.write('precmd_functions+=(_qmate_pp)\n')
+                os.environ["ZDOTDIR"] = d
+                os.execv(shell, [shell, "-i"])
+            else:
+                os.execv(shell, [shell, "-l"])
+        except Exception:
+            os.execv(shell, [shell, "-l"])
+
+    # 把发起方终端设为 raw mode：逐字节转发键盘输入，避免行缓冲/回显干扰
+    if os.isatty(stdin_fd):
+        try:
+            old_termios = termios.tcgetattr(stdin_fd)
+            raw = termios.tcgetattr(stdin_fd)
+            raw[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.PARMRK
+                        | termios.ISTRIP | termios.INLCR | termios.IGNCR
+                        | termios.ICRNL | termios.IXON)
+            raw[1] &= ~termios.OPOST
+            raw[2] &= ~(termios.CSIZE | termios.PARENB)
+            raw[2] |= termios.CS8
+            raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ECHOE | termios.ISIG)
+            termios.tcsetattr(stdin_fd, termios.TCSANOW, raw)
+        except (termios.error, OSError):
+            old_termios = None
+
+    # 补发阶段1 缓存的按键（接入方触发进入时的那一下）
+    for key_data in pending_keys:
+        if key_data:
+            try:
+                os.write(master_fd, key_data)
+            except OSError:
+                pass
+
+    def send_pty(data):
+        proc.stdin.write(_packb([QMATES_OUT_PTY_DATA, 0, data]))
+        proc.stdin.flush()
+
+    # 接入方按键先聚合，短暂停顿后一次性写入；若 shell 启用了 bracketed paste，
+    # 则包裹为一次粘贴，避免多行粘贴被逐行执行/换行丢失
+    input_buf = bytearray()
+    bp_enabled = [False]
+
+    def flush_input():
+        if not input_buf:
+            return
+        data = bytes(input_buf)
+        del input_buf[:]
+        try:
+            if len(data) > 1 and bp_enabled[0]:
+                os.write(master_fd, b"\x1b[200~" + data + b"\x1b[201~")
+            else:
+                os.write(master_fd, data)
+        except OSError:
+            pass
+
+    try:
+        while True:
+            # 窗口变化：同步新大小到本地 shell 和服务端
+            if winch_pending[0]:
+                winch_pending[0] = False
+                sx, sy = get_winsize(stdin_fd)
+                set_winsize(master_fd, sx, sy)
+                try:
+                    sync_layout(sx, sy)
+                except OSError:
+                    pass
+            fds = [master_fd, proc.stdout]
+            if os.isatty(stdin_fd):
+                fds.append(stdin_fd)
+            ready_fds, _, _ = select.select(fds, [], [], 0.03 if input_buf else 0.2)
+            if not ready_fds:
+                if input_buf:
+                    flush_input()
+                continue
+            if master_fd in ready_fds:
+                try:
+                    data = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                # 检测 shell 是否启用 bracketed paste
+                if b"\x1b[?2004h" in data:
+                    bp_enabled[0] = True
+                elif b"\x1b[?2004l" in data:
+                    bp_enabled[0] = False
+                # 本地回显：让发起方自己也能看到并操作这个 shell
+                try:
+                    os.write(1, data)
+                except OSError:
+                    pass
+                send_pty(data)
+            if stdin_fd in ready_fds and os.isatty(stdin_fd):
+                try:
+                    data = os.read(stdin_fd, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                try:
+                    os.write(master_fd, data)
+                except OSError:
+                    pass
+            if proc.stdout in ready_fds:
+                data = proc.stdout.read1(65536)
+                if not data:
+                    break
+                unpacker.feed(data)
+                for msg in unpacker:
+                    if not isinstance(msg, list) or not msg:
+                        continue
+                    t = msg[0]
+                    if t == QMATES_IN_NOTIFY:
+                        # raw mode 下 \n 不回车，补 \r 保证格式不跑偏
+                        os.write(1, (msg[1] + "\r\n").encode("utf-8", "replace"))
+                    elif t == QMATES_IN_SET_ENV:
+                        pass
+                    elif t == QMATES_IN_PANE_KEY and len(msg) >= 3:
+                        input_buf.extend(keycode_to_bytes(msg[2]))
+                    elif t == QMATES_IN_RESIZE and len(msg) >= 3:
+                        if msg[1] > 0 and msg[2] > 0:
+                            set_winsize(master_fd, msg[1], msg[2])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old_termios)
+            except (termios.error, OSError):
+                pass
+        # 清除共享标识
+        try:
+            os.write(1, "\x1b]0;qmate 已退出共享\a".encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            proc.stdin.write(_packb([QMATES_OUT_FIN]))
+            proc.stdin.flush()
+        except OSError:
+            pass
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        proc.terminate()
+
+
+if __name__ == "__main__":
+    main()
