@@ -138,4 +138,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.
 ## License
 
 Released under the **ISC** license (the tmux core is ISC). The `qmate-*` protocol
-code is derived from tmate (MIT). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+code is derived from tmate — whose upstream README declares the **MIT** license
+(the upstream repo has no separate LICENSE file). See [LICENSE](LICENSE) and
+[NOTICE](NOTICE).

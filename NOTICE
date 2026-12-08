@@ -13,7 +13,13 @@ tmate-ssh-server. It is not affiliated with the tmux or tmate projects.
 
 2. **tmate** — https://tmate.io / https://github.com/tmate-io/tmate-ssh-server
    The `qmate-*.c`, `qmate.h`, `qmate-protocol.h` files and the daemon
-   protocol code are derived from tmate, licensed under the **MIT** license.
+   protocol code are derived from tmate.
+
+   The upstream tmate-ssh-server README declares the server code under the
+   **MIT** license ("MIT license." — https://github.com/tmate-io/tmate-ssh-server#license);
+   note that the upstream repository does not ship a separate LICENSE file or
+   per-file copyright headers, so the full MIT notice above is provided in
+   this project's `LICENSE` (section 2).
 
 3. **qmate-specific work** — encrypted connection codes (`qmate join`),
    the `qmate` client, sealed config (`qmate seal`), prompt marker,
