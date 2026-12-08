@@ -115,6 +115,14 @@ qmate decodes host/port/token and connects with ssh.
 - **Paste** — multi-line paste becomes one bracketed paste (not executed line-by-line).
 - **Join hint** — brief on-join hint.
 
+## Known limitations
+
+- `TODO/FIXME` markers from the upstream tmux/tmate code remain in a few places
+  (4 occurrences under `src/`) — see the source for details.
+- Some legacy autotools macro warnings (`AC_HELP_STRING`, `AC_TRY_LINK`) appear
+  during `configure`; they do not affect the build.
+- C-level unit tests are not implemented yet (only client tests + build smoke).
+
 ## Security
 
 - Transport encryption is provided by SSH; server identity is verified via
