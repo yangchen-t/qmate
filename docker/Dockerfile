@@ -1,5 +1,8 @@
 FROM alpine:3.20 AS build
 
+ARG ALPINE_MIRROR=https://dl-cdn.alpinelinux.org
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories
+
 # Runtime libraries (also needed at link time).
 RUN apk add --no-cache \
 	libevent \
@@ -36,6 +39,9 @@ RUN set -ex; \
 
 ### Minimal run-time image
 FROM alpine:3.20
+
+ARG ALPINE_MIRROR=https://dl-cdn.alpinelinux.org
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories
 
 RUN apk add --no-cache \
 	bash \

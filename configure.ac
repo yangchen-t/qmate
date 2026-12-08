@@ -202,6 +202,19 @@ PKG_CHECK_MODULES(
   found_msgpack=no
 )
 if test "x$found_msgpack" = xno; then
+  # alpine 3.20+ 的 msgpack-c 6.x 提供 msgpack-c.pc
+  PKG_CHECK_MODULES(
+    MSGPACK,
+    msgpack-c >= 4.0.0,
+    [
+      CPPFLAGS="$MSGPACK_CFLAGS $CPPFLAGS"
+      LIBS="$MSGPACK_LIBS $LIBS"
+      found_msgpack=yes
+    ],
+    found_msgpack=no
+  )
+fi
+if test "x$found_msgpack" = xno; then
   AC_MSG_ERROR("msgpack >= 1.2.0 not found")
 fi
 

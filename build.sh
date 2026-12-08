@@ -135,7 +135,14 @@ check_deps()
 	done
 
 	MISSING_PKGS=""
-	for pkg in 'msgpack >= 1.2.0' 'libssh >= 0.7.0' libevent ncurses; do
+	# msgpack: 旧版提供 msgpack.pc；alpine 3.20+ 的 msgpack-c 6.x 提供 msgpack-c.pc
+	if pkg-config --exists 'msgpack >= 1.2.0' 2>/dev/null || \
+	   pkg-config --exists 'msgpack-c >= 4.0.0' 2>/dev/null; then
+		:
+	else
+		MISSING_PKGS="$MISSING_PKGS 'msgpack >= 1.2.0'"
+	fi
+	for pkg in 'libssh >= 0.7.0' libevent ncurses; do
 		pkg-config --exists "$pkg" 2>/dev/null || MISSING_PKGS="$MISSING_PKGS $pkg"
 	done
 
