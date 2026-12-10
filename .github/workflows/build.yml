@@ -26,7 +26,10 @@ jobs:
       - name: Python syntax check
         run: python3 -m py_compile client/qmate
       - name: Client tests
-        run: python3 tests/test_client.py
+        run: |
+          python3 tests/test_client.py
+          python3 tests/test_server_log.py
+          python3 tests/test_file_client.py
 
   docker:
     runs-on: ubuntu-latest

@@ -208,7 +208,7 @@ static void qmate_sync_windows(struct session *s,
 	server_redraw_window(wl->window);
 }
 
-static void qmate_sync_layout(__unused struct qmate_session *session,
+static void qmate_sync_layout(struct qmate_session *session,
 			      struct qmate_unpacker *uk)
 {
 	struct session *s;
@@ -225,10 +225,18 @@ static void qmate_sync_layout(__unused struct qmate_session *session,
 			qmate_fatal("can't create main session");
 	}
 
+	/* 记住发起方终端尺寸;共享尺寸取它与所有接入方的最小值 */
+	session->init_sx = (u_int)sx;
+	session->init_sy = (u_int)sy;
+
 	s->sx = sx;
 	s->sy = sy;
 
 	qmate_sync_windows(s, uk);
+
+	/* 有接入方时,把 session/window/pane 收敛到 min(发起方, 接入方),
+	 * 并通知发起方把本地 PTY 调到同一尺寸,两边保持一致。 */
+	recalculate_sizes();
 }
 
 static void qmate_pty_data(__unused struct qmate_session *session,

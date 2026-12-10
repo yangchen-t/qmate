@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdlib.h>
 #include "qmate.h"
 
 static char *cmdline;
@@ -216,13 +217,45 @@ char *get_socket_path(const char *_token)
 	return path;
 }
 
+static const char *session_end_ip;
+
+static void
+log_session_end(void)
+{
+	qmate_info("session end ip=%s reason=%s",
+	    session_end_ip ? session_end_ip : "unknown", log_get_exit_reason());
+}
+
+/* Read-only viewers connect with a separate random "ro-<token>" whose symlink
+ * points at the real session. Resolve it so all viewers of one session share
+ * the same log tag; the SSH token itself (and socket path) is left unchanged.
+ * Shared with the file subsystem for token/session checks. */
+const char *
+qmate_resolve_session_token(const char *token)
+{
+	static char real[QMATES_TOKEN_LEN + 1];
+	char path[PATH_MAX];
+	ssize_t n;
+
+	if (strncmp(token, "ro-", 3) != 0)
+		return token;
+
+	snprintf(path, sizeof path, QMATES_WORKDIR "/sessions/%s", token);
+	n = readlink(path, real, sizeof(real) - 1);
+	if (n <= 0)
+		return token;
+	real[n] = '\0';
+	return real;
+}
+
 void set_session_token(struct qmate_session *session, const char *token)
 {
+	const char *log_token = qmate_resolve_session_token(token);
+
 	session->session_token = xstrdup(token);
 	socket_path = get_socket_path(token);
 
-	xasprintf((char **)&session->obfuscated_session_token, "%.4s...",
-		  session->session_token);
+	xasprintf((char **)&session->obfuscated_session_token, "%.4s...", log_token);
 
 	size_t size = cmdline_end - cmdline;
 	memset(cmdline, 0, size);
@@ -231,10 +264,19 @@ void set_session_token(struct qmate_session *session, const char *token)
 		session->ssh_client.role == QMATES_ROLE_DAEMON ? "(daemon)" : "(pty client)",
 		session->ssh_client.ip_address);
 
-	char *log_prefix;
-	xasprintf(&log_prefix, "[%s] ", session->obfuscated_session_token);
-	set_log_prefix(log_prefix);
-	free(log_prefix);
+	/* One stable tag per session across daemon and viewer processes.
+	 * set_log_identity is a no-op on a second call (e.g. websocket rename),
+	 * so a process never drifts its tag mid-session. */
+	if (set_log_identity(log_token,
+	    session->ssh_client.role == QMATES_ROLE_DAEMON ? "daemon" : "viewer")) {
+		session_end_ip = session->ssh_client.ip_address;
+		atexit(log_session_end);
+		qmate_info("session begin ip=%s token=%s", session_end_ip,
+		    session->obfuscated_session_token);
+		if (log_token != token)
+			qmate_info("session alias %s -> %s", token,
+			    log_get_session_id());
+	}
 }
 
 void close_fds_except(int *fd_to_preserve, int num_fds)

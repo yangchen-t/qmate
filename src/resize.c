@@ -18,10 +18,39 @@
 
 #include <sys/types.h>
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "tmux.h"
 #include "qmate.h"
+
+/* 尺寸是否可用:0 或离谱的值(未初始化/异常)不能用于共享,否则会黑屏。 */
+static int
+qmate_size_sane(u_int sx, u_int sy)
+{
+	return sx >= 2 && sy >= 2 && sx <= 4096 && sy <= 2048;
+}
+
+/* 尺寸策略:viewer(默认,接入方优先) / initiator / off(不调整 pane,旧行为) */
+static int
+qmate_resize_mode(void)
+{
+	static int mode = -1;
+	const char *m;
+
+	if (mode < 0) {
+		m = getenv("QMATES_RESIZE_MODE");
+		if (m != NULL && strcmp(m, "off") == 0)
+			mode = 0;
+		else if (m != NULL && strcmp(m, "initiator") == 0)
+			mode = 1;
+		else
+			mode = 2;
+		qmate_info("resize mode=%s",
+		    mode == 0 ? "off" : mode == 1 ? "initiator" : "viewer");
+	}
+	return mode;
+}
 
 /*
  * Recalculate window and session sizes.
@@ -61,10 +90,9 @@ recalculate_sizes(void)
 		TAILQ_FOREACH(c, &clients, entry) {
 			if (c->flags & CLIENT_SUSPENDED)
 				continue;
-#ifdef QMATES
-			if (c->flags & CLIENT_READONLY)
+			/* 刚建立的接入方 pty 可能还没拿到终端尺寸;0/异常尺寸不参与 */
+			if (!qmate_size_sane(c->tty.sx, c->tty.sy))
 				continue;
-#endif
 			if (c->session == s) {
 				if (c->tty.sx < ssx)
 					ssx = c->tty.sx;
@@ -79,15 +107,56 @@ recalculate_sizes(void)
 		}
 
 #ifdef QMATES
-		if (qmate_has_websocket()) {
-			if (qmate_session->websocket_sy < ssy)
-				ssy = qmate_session->websocket_sy;
-			if (qmate_session->websocket_sx < ssx)
-				ssx = qmate_session->websocket_sx;
+		/*
+		 * 共享尺寸策略(QMATES_RESIZE_MODE):
+		 *   viewer(默认): 取接入方最小尺寸,发起方兜底,不会 0 尺寸;
+		 *   initiator:    固定用发起方尺寸;
+		 *   off:          完全不调整 pane/PTY(旧行为,用于排查渲染问题)。
+		 */
+		if (qmate_resize_mode() == 0)
+			return;
+
+		if (qmate_resize_mode() == 1) {
+			if (qmate_size_sane(qmate_session->init_sx,
+			    qmate_session->init_sy)) {
+				ssx = qmate_session->init_sx;
+				ssy = qmate_session->init_sy;
+			} else {
+				ssx = 80;
+				ssy = 24;
+			}
 		}
 
-		qmate_client_resize(ssx, ssy);
-		return;
+		if (ssx == UINT_MAX || ssy == UINT_MAX ||
+		    !qmate_size_sane(ssx, ssy)) {
+			/* 接入方尺寸不可用/异常:回退到发起方尺寸 */
+			if (qmate_size_sane(qmate_session->init_sx,
+			    qmate_session->init_sy)) {
+				ssx = qmate_session->init_sx;
+				ssy = qmate_session->init_sy;
+			} else {
+				ssx = 80;
+				ssy = 24;
+			}
+			qmate_info("resize fallback to %ux%u "
+			    "(no valid viewer size, viewers=%u init=%ux%u)",
+			    ssx, ssy, s->attached, qmate_session->init_sx,
+			    qmate_session->init_sy);
+		}
+
+		if (ssx != UINT_MAX && ssy != UINT_MAX) {
+			if (ssx != qmate_session->synced_sx ||
+			    ssy != qmate_session->synced_sy) {
+				qmate_session->synced_sx = ssx;
+				qmate_session->synced_sy = ssy;
+				qmate_info("resize session to %ux%u "
+				    "(viewers=%u init=%ux%u)", ssx, ssy,
+				    s->attached, qmate_session->init_sx,
+				    qmate_session->init_sy);
+				qmate_client_resize(ssx, ssy);
+			}
+		}
+		/* 继续走正常流程,让 session/window/pane 尺寸与主控 PTY 一致 */
 #endif
 
 		if (ssx == UINT_MAX || ssy == UINT_MAX) {
@@ -157,6 +226,13 @@ recalculate_sizes(void)
 			window_unzoom(w);
 #ifndef QMATES
 		layout_resize(w, ssx, ssy);
+#else
+		/*
+		 * QMATES 的 pane 布局由 daemon 的 SYNC_LAYOUT 管理,不走 layout_resize;
+		 * 但必须同步调整 pane 尺寸,否则 window 与 pane 尺寸不一致会导致重绘乱码。
+		 */
+		if (w->active != NULL)
+			window_pane_resize(w->active, ssx, ssy);
 #endif
 		window_resize(w, ssx, ssy);
 		if (is_zoomed && window_pane_visible(w->active))

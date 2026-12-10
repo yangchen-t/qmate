@@ -2396,6 +2396,10 @@ void	log_close(void);
 #define log_debug(...) log_emit(LOG_DEBUG+1, __VA_ARGS__)
 void init_logging(int log_level);
 void set_log_prefix(char *_log_prefix);
+int set_log_identity(const char *token, const char *role);
+const char *log_get_session_id(void);
+void log_set_exit_reason(const char *reason);
+const char *log_get_exit_reason(void);
 void printflike(2, 3) log_emit(int level, const char *, ...);
 __dead void printflike(1, 2) fatal(const char *, ...);
 __dead void printflike(1, 2) fatalx(const char *, ...);

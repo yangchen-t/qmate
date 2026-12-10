@@ -3,7 +3,10 @@
 记录时间：2026-12-08
 工作目录：`~/qmate`
 
-> 本文是本地搭建**过程记录**，早期章节的排查细节属于历史过程。**最新的功能与用法以 [README.md](../README.md) 和 [DEPLOY.md](DEPLOY.md) 为准**。
+> 本文是本地搭建**过程记录**（当时构建镜像用的还是 alpine 3.16，现已升级为
+> alpine 3.20）。早期章节的排查细节属于历史过程，**最新的功能与用法以
+> [README.md](../README.md) 和 [DEPLOY.md](DEPLOY.md) 为准**；日常部署直接用
+> `scripts/deploy-server.sh`（见 DEPLOY.md 第 3 节）。
 
 ## 1. 目标
 
@@ -238,10 +241,11 @@ docker stop qmate-local-test
 
 - `qmate-debug.c` 的 musl 兼容修改是为了让本地 alpine 镜像能正常启动；崩溃堆栈打印在 musl 上仍可能不可用，但不影响服务本身。
 - 完全无缓存的镜像重建受 alpine 3.16 软件源下载速度限制；如需严格的全层重建，建议先把 Dockerfile 的基础镜像换成仍在维护的 alpine 版本，或改用 glibc 基础镜像。
+  （**已落实**：Dockerfile 现基于 alpine 3.20，且支持 `ALPINE_MIRROR` build-arg 换源。）
 
 ## 12. 发起方（daemon）配置
 
-本仓库只有服务端，没有独立的 qmate 客户端 CLI。要发起共享，客户端必须完成一个很小的 SSH + msgpack 握手。仓库中的 `qmate` 命令是完整实现。
+本仓库同时提供服务端与客户端 CLI。客户端 `client/qmate` 是完整实现：完成 SSH + msgpack 握手，把本地 shell 的 PTY 同步到服务端。
 
 ### 12.1 握手协议
 
@@ -297,7 +301,7 @@ cp client/qmate /usr/local/bin/qmate
 
 依赖：Python 3 标准库、OpenSSH 客户端（无需 pip 包）。
 
-**加密配置（地址/端口不落明文）**：用 `qmate seal <host> <port> [user]` 生成 `set -g qmates-server-sealed <码>`，写入 `~/.qmate.conf` 替代明文 host/port/user，qmate 启动时解密。
+**加密配置（地址/端口不落明文）**：用 `qmate seal <host> <port> [user]` 生成 `set -g qmates-server-sealed <码>`，写入 `~/.qmate.conf` 替代明文 host/port/user，qmate 启动时解密。seal 是确定性加密：同一 host/port/user 每次得到同一个值，配置不漂移；`qmate join` 连接码仍每次随机。
 
 **连接码接入**：`qmate` 发起后会打印 `qmate join <码>`（不显示服务器地址/端口）。接入方运行 `qmate join <码>`，qmate 解码出 host/port/token 后再 ssh 连入。接入方需要 qmate；若只能用标准 ssh，则必须知道明文地址端口。
 
@@ -337,7 +341,7 @@ ssh session: ssh -p2200 xxxx@host
 
 | 配置 | 行为 |
 | ---- | ---- |
-| fingerprint 正确 | 逐条打印「指纹校验通过」，正常发起共享 |
+| fingerprint 正确 | 静默通过，正常发起共享（校验失败才有详细报错） |
 | fingerprint 错误 | 打印「已拒绝连接」，退出，不发起共享 |
 | 未配置 fingerprint | 打印 MITM 警告，退回 `StrictHostKeyChecking=no` 继续（不推荐） |
 

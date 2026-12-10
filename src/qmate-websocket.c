@@ -185,8 +185,11 @@ static void ctl_rename_session(struct qmate_session *session,
 {
 	char *stoken = unpack_string(uk);
 	char *stoken_ro = unpack_string(uk);
+	const char *old_token = session->session_token;
 
 	set_session_token(session, stoken);
+	qmate_info("session rename old=%.4s... new=%.4s...",
+	    old_token ? old_token : "", stoken);
 
 	free(stoken);
 	free(stoken_ro);

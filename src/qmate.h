@@ -16,7 +16,7 @@ struct qmate_session;
 #define qmate_debug(...) log_emit(LOG_DEBUG, __VA_ARGS__)
 #define qmate_info(...)  log_emit(LOG_INFO,  __VA_ARGS__)
 #define qmate_fatal(...) fatalx( __VA_ARGS__)
-#define qmate_fatal_quiet(...)  ({qmate_debug(__VA_ARGS__); exit(1);})
+#define qmate_fatal_quiet(...)  ({qmate_debug(__VA_ARGS__); log_set_exit_reason("fatal"); exit(1);})
 
 /* qmate-auth-keys.c */
 extern void qmate_hook_set_option_auth(const char *name, const char *val);
@@ -125,12 +125,14 @@ extern void qmate_hook_set_option(const char *name, const char *val);
 
 /* qmate-ssh-exec.c */
 extern void qmate_spawn_exec(struct qmate_session *session);
+extern void qmate_spawn_file_server(struct qmate_session *session);
 extern void qmate_dump_exec_response(struct qmate_session *session,
 				     int exit_code, const char *message);
 
 /* qmate-ssh-client-pty.c */
 extern void qmate_spawn_pty_client(struct qmate_session *session);
 extern int qmate_validate_session_token(const char *token);
+extern const char *qmate_resolve_session_token(const char *token);
 
 /* qmate-ssh-server.c */
 
@@ -140,6 +142,7 @@ extern int qmate_validate_session_token(const char *token);
 #define QMATES_ROLE_DAEMON	1
 #define QMATES_ROLE_PTY_CLIENT	2
 #define QMATES_ROLE_EXEC		3
+#define QMATES_ROLE_FILE		4
 
 struct qmate_ssh_client;
 typedef void ssh_client_latency_cb(void *userdata, int latency_ms);
@@ -228,6 +231,10 @@ struct qmate_session {
 	int client_protocol_version;
 	struct event ev_notify_timer;
 	bool fin_received;
+
+	/* 发起方终端尺寸(来自 SYNC_LAYOUT)与上一次下发的共享尺寸 */
+	u_int init_sx, init_sy;
+	u_int synced_sx, synced_sy;
 
 	int websocket_fd;
 	struct bufferevent *bev_websocket;

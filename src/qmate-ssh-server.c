@@ -77,6 +77,8 @@ static int subsystem_request(__unused ssh_session session,
 
 	if (!strcmp(subsystem, "qmate"))
 		client->role = QMATES_ROLE_DAEMON;
+	else if (!strcmp(subsystem, "qmate-file"))
+		client->role = QMATES_ROLE_FILE;
 
 	return 0;
 }
@@ -277,6 +279,7 @@ static void client_bootstrap(struct qmate_session *_session)
 	case QMATES_ROLE_DAEMON:		qmate_spawn_daemon(_session);		break;
 	case QMATES_ROLE_PTY_CLIENT:	qmate_spawn_pty_client(_session);	break;
 	case QMATES_ROLE_EXEC:		qmate_spawn_exec(_session);		break;
+	case QMATES_ROLE_FILE:		qmate_spawn_file_server(_session);	break;
 	}
 	/* never reached */
 }
@@ -432,6 +435,11 @@ static ssh_bind prepare_ssh(const char *keys_dir, const char *bind_addr, int por
 	if (ssh_bind_listen(bind) < 0)
 		qmate_fatal("Error listening to socket: %s", ssh_get_error(bind));
 
+	qmate_info("init keys=%s listen=%d advertise=%d host=%s",
+	    qmate_settings->keys_dir ?: "", port,
+	    qmate_settings->ssh_port_advertized > 0 ?
+	    qmate_settings->ssh_port_advertized : port,
+	    qmate_settings->qmate_host ?: "");
 	qmate_info("Accepting connections on %s:%d", bind_addr ?: "", port);
 
 	return bind;

@@ -202,7 +202,18 @@ VERSION = "qmate-1.0"
 # protocol 6：服务端不再对 keycode 做 -9 的旧版兼容偏移，按键映射才能对上
 PROTO = 6
 KEYC_BASE = 0x100000000000
-KEYC_MASK_MOD = 0xE00000000000  # KEYC_ESCAPE|KEYC_CTRL|KEYC_SHIFT（不含 BASE）
+KEYC_ESCAPE = 0x200000000000
+KEYC_CTRL = 0x400000000000
+KEYC_SHIFT = 0x800000000000
+KEYC_MASK_MOD = KEYC_ESCAPE | KEYC_CTRL | KEYC_SHIFT
+
+# zsh/ZLE 等会把本地终端切到应用光标模式(DECCKM),方向键应回写 ESC O x;
+# 普通模式用 ESC [ x。由 shell 输出里的 [?1h / [?1l 跟踪。
+_app_cursor = [False]
+_ARROWS_APP = {
+    60: b"\x1bOH", 61: b"\x1bOF",  # HOME END
+    65: b"\x1bOA", 66: b"\x1bOB", 67: b"\x1bOD", 68: b"\x1bOC",  # UP DOWN LEFT RIGHT
+}
 
 # KEYC_BASE + enum 偏移（见 tmux.h）
 _SPECIAL_KEYS = {
@@ -221,9 +232,38 @@ for _i in range(5, 13):
 def keycode_to_bytes(key):
     if key < 256:
         return bytes([key])
+    mods = key & KEYC_MASK_MOD
     base = key & ~KEYC_MASK_MOD  # 只去掉 ESCAPE/CTRL/SHIFT，保留 KEYC_BASE
-    idx = base - KEYC_BASE
-    return _SPECIAL_KEYS.get(idx, b"")
+    if base >= KEYC_BASE:
+        idx = base - KEYC_BASE
+        if _app_cursor[0] and idx in _ARROWS_APP:
+            data = _ARROWS_APP[idx]
+        else:
+            data = _SPECIAL_KEYS.get(idx, b"")
+        if mods & KEYC_ESCAPE:
+            data = b"\x1b" + data
+        return data
+
+    # 修饰位 + ASCII/Unicode：tmux 把 Ctrl-A 编码成 KEYC_CTRL|'a'，必须还原成
+    # 控制字节，而不是去特殊键表里查（否则索引为负、按键被丢弃）。
+    try:
+        ch = chr(base)
+    except ValueError:
+        return b""
+    if mods & KEYC_CTRL:
+        if base == ord("?"):
+            data = b"\x7f"
+        elif base == ord(" "):
+            data = b"\x00"
+        elif 0x40 <= base <= 0x7e:
+            data = bytes([base & 0x1f])
+        else:
+            data = ch.encode()
+    else:
+        data = ch.encode()
+    if mods & KEYC_ESCAPE:  # Alt+键 = ESC 前缀
+        data = b"\x1b" + data
+    return data
 
 
 # ---- 连接码：把 host/port/token 加密成一段不可直读的字符串，接入方用 `qmate join` 解出后连接 ----
@@ -245,6 +285,37 @@ def encrypt_conn(host, port, token):
     ks = _ks(len(plain), nonce)
     ct = bytes(a ^ b for a, b in zip(plain, ks))
     return base64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
+
+
+def seal_conn(host, port, user):
+    """seal 用的确定性加密:nonce 由明文派生,同一 host/port/user 永远得到
+    同一个 sealed 值——多次安装/升级/换机器打包时配置不会反复变。
+    解密与 encrypt_conn 的输出完全兼容(decrypt_conn 不区分来源)。
+    连接码(qmate join)不用这个:token 每次会话都随机,保持 encrypt_conn 的随机 nonce。"""
+    plain = ("%s|%d|%s" % (host, int(port), user)).encode()
+    nonce = hashlib.sha256(_QMATES_SECRET + plain).digest()[:8]
+    ks = _ks(len(plain), nonce)
+    ct = bytes(a ^ b for a, b in zip(plain, ks))
+    return base64.urlsafe_b64encode(nonce + ct).decode().rstrip("=")
+
+
+def session_tag(token):
+    """与服务端 set_log_identity() 一致的 FNV-1a 32 位会话 tag。
+    输入连接码或 token,输出 8 位十六进制日志 tag。"""
+    h = 2166136261
+    for c in token.encode():
+        h ^= c
+        h = (h * 16777619) & 0xffffffff
+    return "%08x" % h
+
+
+def tag_from_code(code):
+    """连接码或裸 token -> 会话 tag。连接码先解出 token;解不开就当裸 token。"""
+    try:
+        host, port, token = decrypt_conn(code)
+        return session_tag(token), (host, port, token)
+    except Exception:
+        return session_tag(code), None
 
 
 def decrypt_conn(code):
@@ -342,9 +413,7 @@ def verify_host_key(host, port, cfg):
         print("[qmate]   ssh-keyscan -p <port> <host> | ssh-keygen -lf -E sha256 -f -", file=sys.stderr)
         sys.exit(1)
 
-    for keytype, fp in matched.items():
-        print(f"[qmate] {keytype} 指纹校验通过: {fp}", file=sys.stderr)
-
+    # 校验通过保持静默:指纹是安全机制,不是需要确认的操作;异常路径已在上面退出
     kh = tempfile.NamedTemporaryFile("w", delete=False, prefix="qmate-known-hosts-")
     kh.write("\n".join(host_keys) + "\n")
     kh.close()
@@ -370,7 +439,341 @@ def get_winsize(fd=0):
     return 80, 24
 
 
+def file_conn_cfg():
+    """读取 ~/.qmate.conf(可 -c 覆盖),返回 (host, port, cfg)。"""
+    path = os.path.expanduser("~/.qmate.conf")
+    if "-c" in sys.argv:
+        i = sys.argv.index("-c")
+        if i + 1 >= len(sys.argv):
+            print("usage: qmate -c CONFIG <send|recv|ls|rm>", file=sys.stderr)
+            sys.exit(1)
+        path = sys.argv[i + 1]
+
+    cfg = load_config(path)
+    sealed = cfg.get("qmates-server-sealed")
+    s_host = s_port = None
+    if sealed:
+        try:
+            s_host, s_port, _ = decrypt_conn(sealed)
+        except Exception:
+            pass
+    host = s_host or cfg.get("qmates-server-host", "127.0.0.1")
+    port = str(s_port) if s_port is not None else cfg.get("qmates-server-port", "2200")
+    return host, port, cfg
+
+
+def human_size(n):
+    """1024 进制的人类可读大小：满 KB/MB/GB/TB 自动换单位。"""
+    n = int(n)
+    if n < 1024:
+        return f"{n} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}"
+
+
+def file_parse_args(argv):
+    """解析文件命令参数: -j/--code <连接码> 或 -t/--token <token>(或 QMATES_TOKEN)。"""
+    rest, code, token = [], None, None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-j", "--code", "-t", "--token"):
+            if i + 1 >= len(argv):
+                print(f"qmate: {a} 需要一个参数", file=sys.stderr)
+                sys.exit(1)
+            if a in ("-j", "--code"):
+                code = argv[i + 1]
+            else:
+                token = argv[i + 1]
+            i += 2
+            continue
+        rest.append(a)
+        i += 1
+    return rest, code, token
+
+
+def file_main(argv):
+    """qmate send/recv/ls/rm —— 仅在会话存活期间可用，需要连接码或 token。"""
+    argv, code, token = file_parse_args(argv)
+    if not argv:
+        print("usage: qmate send <file> -j <code> | qmate ls -t <token>", file=sys.stderr)
+        sys.exit(1)
+    cmd = argv[0]
+
+    host, port, cfg = file_conn_cfg()
+    if code:
+        try:
+            host, port, token = decrypt_conn(code)
+            port = str(port)
+        except Exception:
+            print("qmate: 连接码无效", file=sys.stderr)
+            sys.exit(1)
+    else:
+        token = token or os.environ.get("QMATES_TOKEN")
+        if not token:
+            print("qmate: 文件操作必须持有有效会话 token："
+                  "用 -j <连接码> 或 -t <token>（会话存活期间有效）",
+                  file=sys.stderr)
+            sys.exit(1)
+
+    def fail(msg):
+        print(f"qmate {cmd}: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+    known_hosts = verify_host_key(host, port, cfg)
+    if known_hosts:
+        hostkey_opts = [
+            "-o", f"UserKnownHostsFile={known_hosts}",
+            "-o", "StrictHostKeyChecking=yes",
+        ]
+    else:
+        hostkey_opts = [
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+        ]
+
+    ssh_cmd = [
+        "ssh", "-s", "-p", str(port),
+        *hostkey_opts,
+        "-o", "ServerAliveInterval=30",
+        f"{token}@{host}", "qmate-file",
+    ]
+    proc = subprocess.Popen(
+        ssh_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE)
+
+    def send_line(s):
+        proc.stdin.write((s + "\n").encode())
+        proc.stdin.flush()
+
+    def read_line():
+        raw = proc.stdout.readline()
+        if not raw:
+            return ""
+        return raw.decode(errors="replace").rstrip("\r\n")
+
+    # 服务端先鉴权并回 READY；token 无效/会话已结束会回 ERR
+    greeting = read_line()
+    if greeting != "READY":
+        err = proc.stderr.read().decode(errors="replace").strip()
+        print(f"qmate {cmd}: {greeting or '连接失败'}"
+              + (f" ({err})" if err else ""), file=sys.stderr)
+        sys.exit(1)
+
+    if cmd == "send":
+        if len(argv) < 2:
+            fail("usage: qmate send <本地文件> [远端名] -j <连接码>")
+        local = argv[1]
+        if not os.path.isfile(local):
+            fail(f"本地文件不存在: {local}")
+        name = os.path.basename(argv[2] if len(argv) >= 3 else local)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            fail("文件名只能包含字母/数字/点/下划线/连字符")
+        size = os.path.getsize(local)
+        send_line(f"PUT {name} {size}")
+        resp = read_line()
+        if resp != "OK":
+            fail(f"上传被拒绝: {resp}")
+        with open(local, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                proc.stdin.write(chunk)
+            proc.stdin.flush()
+        resp = read_line()
+        if resp != "DONE":
+            fail(f"上传未完成: {resp}")
+        print(f"已上传 {name} ({size} 字节)")
+
+    elif cmd == "recv":
+        if len(argv) < 2:
+            fail("usage: qmate recv <远端名> [本地文件] -j <连接码>")
+        name = argv[1]
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            fail("文件名只能包含字母/数字/点/下划线/连字符")
+        local = argv[2] if len(argv) >= 3 else name
+        send_line(f"GET {name}")
+        resp = read_line()
+        if not resp.startswith("SIZE "):
+            fail(f"下载失败: {resp}")
+        size = int(resp.split()[1])
+        left = size
+        with open(local, "wb") as f:
+            while left > 0:
+                chunk = proc.stdout.read(min(left, 65536))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            fail(f"下载不完整: 少 {left} 字节")
+        print(f"已下载 {name} -> {local} ({size} 字节)")
+
+    elif cmd == "ls":
+        send_line("LIST")
+        rows = []
+        while True:
+            line = read_line()
+            if not line or line == "END":
+                break
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                try:
+                    rows.append((parts[0], int(parts[1])))
+                except ValueError:
+                    pass
+        if rows:
+            width = max(len(name) for name, _ in rows)
+            for name, size in rows:
+                print(f"{name:<{width}}  {human_size(size):>10}")
+
+    elif cmd == "rm":
+        if len(argv) < 2:
+            fail("usage: qmate rm <远端名> -j <连接码>")
+        name = argv[1]
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            fail("文件名只能包含字母/数字/点/下划线/连字符")
+        send_line(f"DEL {name}")
+        resp = read_line()
+        if resp != "OK":
+            fail(f"删除失败: {resp}")
+        print(f"已删除 {name}")
+
+    else:
+        fail(f"未知文件命令: {cmd}")
+
+    send_line("QUIT")
+    proc.stdin.close()
+    proc.wait(timeout=10)
+
+
+HELP_TEXT = """qmate — 终端共享
+
+用法:
+  qmate [host] [port] [user]          发起共享（读取 ~/.qmate.conf）
+  qmate join <连接码>                 接入共享会话
+  qmate seal <host> <port> [user]     生成加密配置行
+  qmate tag <连接码|token>            计算服务端日志会话 tag
+  qmate send <文件> [远端名] -j <码>  上传文件（-j 连接码 / -t token）
+  qmate recv <远端名> [本地名] -j <码> 下载文件
+  qmate ls -j <码>                    查看远端文件
+  qmate rm <远端名> -j <码>           删除远端文件
+  qmate completion bash|zsh           输出 shell 补全脚本
+  qmate help                          显示本帮助
+
+通用选项:
+  -c, --config <文件>                 指定配置文件（默认 ~/.qmate.conf）
+
+提示:
+  · 文件操作必须持有有效会话 token（-j 连接码或 -t token），且会话存活期间可用
+  · 补全安装:
+      bash: source <(qmate completion bash)
+      zsh : source <(qmate completion zsh)
+"""
+
+BASH_COMPLETION = r'''_qmate_completion() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local commands="join seal tag send recv ls rm completion help"
+
+    case "$prev" in
+        -c|--config|send|recv)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        -j|--code|-t|--token)
+            COMPREPLY=()
+            return 0
+            ;;
+    esac
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        return 0
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ) ;;
+        send|recv)  COMPREPLY=( $(compgen -f -- "$cur") ) ;;
+        *)          COMPREPLY=() ;;
+    esac
+    return 0
+}
+complete -F _qmate_completion qmate
+'''
+
+ZSH_COMPLETION = r'''#compdef qmate
+_qmate() {
+    local -a commands
+    commands=(
+        'join:接入共享会话'
+        'seal:生成加密配置行'
+        'tag:计算日志会话 tag'
+        'send:上传文件'
+        'recv:下载文件'
+        'ls:列出远端文件'
+        'rm:删除远端文件'
+        'completion:输出补全脚本'
+        'help:帮助'
+    )
+    _arguments -C \
+        '(-c --config)'{-c,--config}'[配置文件]:file:_files' \
+        '(-j --code)'{-j,--code}'[连接码]:code:' \
+        '(-t --token)'{-t,--token}'[会话 token]:token:' \
+        '1: :->cmd' \
+        '*: :->args'
+
+    case $state in
+        cmd) _describe 'command' commands ;;
+        args)
+            case $words[2] in
+                completion) _values 'shell' bash zsh ;;
+                send|recv) _files ;;
+            esac
+            ;;
+    esac
+}
+_qmate "$@"
+'''
+
+
+def print_help():
+    print(HELP_TEXT)
+
+
+def print_completion(shell):
+    if shell == "bash":
+        print(BASH_COMPLETION)
+    elif shell == "zsh":
+        print(ZSH_COMPLETION)
+    else:
+        print("usage: qmate completion bash|zsh", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
+    # 统一帮助与 shell 补全
+    if len(sys.argv) >= 2 and sys.argv[1] in ("help", "-h", "--help"):
+        print_help()
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "completion":
+        print_completion(sys.argv[2] if len(sys.argv) >= 3 else "bash")
+        return
+
+    # 文件传输:qmate send/recv/ls/rm(走 subsystem qmate-file)
+    # 允许 -c CONFIG 出现在命令前:qmate -c conf send <file>
+    file_args = sys.argv[1:]
+    if "-c" in file_args:
+        i = file_args.index("-c")
+        file_args = file_args[:i] + (file_args[i + 2:] if i + 1 < len(file_args) else [])
+    if file_args and file_args[0] in ("send", "recv", "ls", "rm"):
+        file_main(file_args)
+        return
+
     # qmate join <连接码>：接入方用连接码连接（码里含加密的 host/port/token）
     if len(sys.argv) >= 2 and sys.argv[1] == "join":
         if len(sys.argv) < 3:
@@ -380,13 +783,25 @@ def main():
         os.execvp("ssh", ["ssh", "-tt", "-p", str(port), f"{token}@{host}"])
         return
 
+    # qmate tag <连接码|token>：算出该会话在服务端日志里的 tag（排障用）
+    if len(sys.argv) >= 2 and sys.argv[1] == "tag":
+        if len(sys.argv) < 3:
+            print("usage: qmate tag <连接码|token>", file=sys.stderr)
+            sys.exit(1)
+        tag, decoded = tag_from_code(sys.argv[2])
+        if decoded:
+            host, port, token = decoded
+            print(f"host={host} port={port} token={token}")
+        print(f"session tag: {tag}")
+        return
+
     # qmate seal <host> <port> [user]：生成加密的配置行，host/port/user 在配置文件里不落明文
     if len(sys.argv) >= 2 and sys.argv[1] == "seal":
         if len(sys.argv) < 4:
             print("usage: qmate seal <host> <port> [user]", file=sys.stderr)
             sys.exit(1)
         u = sys.argv[4] if len(sys.argv) >= 5 else "qmate"
-        print("set -g qmates-server-sealed " + encrypt_conn(sys.argv[2], int(sys.argv[3]), u))
+        print("set -g qmates-server-sealed " + seal_conn(sys.argv[2], int(sys.argv[3]), u))
         return
 
     parser = argparse.ArgumentParser(description="发起 qmate 共享会话")
@@ -472,6 +887,7 @@ def main():
 
     unpacker = Unpacker()
     master_fd = None
+    pending_resize = [None]  # 阶段1 收到的 resize(接入方先连入时)
     pid = None
     old_termios = None
 
@@ -510,8 +926,9 @@ def main():
                 if len(msg) >= 3:
                     pending_keys.append(keycode_to_bytes(msg[2]))
                 enter = True
-            elif t == QMATES_IN_RESIZE:
-                pass
+            elif t == QMATES_IN_RESIZE and len(msg) >= 3:
+                if msg[1] >= 2 and msg[2] >= 2:
+                    pending_resize[0] = (msg[1], msg[2])
         if enter:
             print("[qmate] 检测到接入方，进入共享终端…", flush=True)
             break
@@ -565,6 +982,12 @@ def main():
                 os.execv(shell, [shell, "-l"])
         except Exception:
             os.execv(shell, [shell, "-l"])
+
+    # 接入方先连入时,阶段1 已把共享尺寸定为接入方大小;这里补应用到本地 PTY
+    if pending_resize[0] is not None:
+        set_winsize(master_fd, pending_resize[0][0], pending_resize[0][1])
+    else:
+        set_winsize(master_fd, sx, sy)
 
     # 把发起方终端设为 raw mode：逐字节转发键盘输入，避免行缓冲/回显干扰
     if os.isatty(stdin_fd):
@@ -643,6 +1066,11 @@ def main():
                     bp_enabled[0] = True
                 elif b"\x1b[?2004l" in data:
                     bp_enabled[0] = False
+                # 应用光标模式(DECCKM):决定方向键回写的序列形式
+                if b"\x1b[?1h" in data:
+                    _app_cursor[0] = True
+                elif b"\x1b[?1l" in data:
+                    _app_cursor[0] = False
                 # 本地回显：让发起方自己也能看到并操作这个 shell
                 try:
                     os.write(1, data)
@@ -677,7 +1105,8 @@ def main():
                     elif t == QMATES_IN_PANE_KEY and len(msg) >= 3:
                         input_buf.extend(keycode_to_bytes(msg[2]))
                     elif t == QMATES_IN_RESIZE and len(msg) >= 3:
-                        if msg[1] > 0 and msg[2] > 0:
+                        # 防御:服务端已兜底,这里再拒绝 0/1 尺寸避免黑屏
+                        if msg[1] >= 2 and msg[2] >= 2:
                             set_winsize(master_fd, msg[1], msg[2])
     except KeyboardInterrupt:
         pass

@@ -7,10 +7,59 @@
 
 #include <libssh/server.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include "qmate.h"
+
+/* 接入方指令审计(默认关闭)。按键在 on_ssh_channel_read() 进入服务端时可见,
+ * 用行缓冲组装成可读命令行,经现有日志系统输出(自动带会话 tag / 角色 / 时间)。 */
+#define RECORD_NOTICE_STR	"\r\n[qmate] 本会话接入方指令将被记录用于审计\r\n"
+
+static int record_viewer;
+static char record_line[4096];
+static size_t record_len;
+
+static void
+record_viewer_input(struct qmate_session *session, const char *data, uint32_t len)
+{
+	uint32_t i;
+	unsigned char c;
+
+	if (!record_viewer || session->readonly)
+		return;
+
+	for (i = 0; i < len; i++) {
+		c = (unsigned char)data[i];
+		if (c == 27) {
+			/* 跳过方向键/Tab 补全等转义序列(近似处理,不改变行缓冲)。
+			 * CSI: ESC '[' 参数(0x20-0x3f)* 终结符(0x40-0x7e) */
+			if (i + 1 < len)
+				i++;
+			if (i < len && data[i] == '[')
+				i++;
+			while (i < len && (unsigned char)data[i] < 0x40)
+				i++;
+			continue;
+		}
+		if (c == '\r' || c == '\n') {
+			if (record_len) {
+				record_line[record_len] = '\0';
+				qmate_info("viewer command ip=%s text=\"%s\"",
+				    session->ssh_client.ip_address, record_line);
+				record_len = 0;
+			}
+		} else if (c == 127 || c == '\b') {
+			if (record_len)
+				record_len--;
+		} else if (c >= 0x20 && c < 0x7f) {
+			if (record_len + 1 < sizeof(record_line))
+				record_line[record_len++] = (char)c;
+		}
+	}
+}
 
 static int on_ssh_channel_read(__unused ssh_session _session,
 			       __unused ssh_channel channel,
@@ -24,6 +73,8 @@ static int on_ssh_channel_read(__unused ssh_session _session,
 
 	if (session->readonly)
 		return total_len;
+
+	record_viewer_input(session, data, total_len);
 
 	setblocking(session->pty, 1);
 	while (total_len) {
@@ -175,9 +226,14 @@ void qmate_spawn_pty_client(struct qmate_session *session)
 	struct stat fstat;
 	int slave_pty;
 	int ret;
+	const char *rec = getenv("QMATES_RECORD_VIEWER_COMMANDS");
+
+	/* 指令审计默认开启;显式设为 "0" 才关闭。 */
+	record_viewer = (rec == NULL || strcmp(rec, "0") != 0);
 
 	if (qmate_validate_session_token(token) < 0) {
 		ssh_echo(client, BAD_TOKEN_ERROR_STR);
+		qmate_info("auth failed ip=%s reason=invalid-token", client->ip_address);
 		qmate_fatal("Invalid token");
 	}
 
@@ -225,6 +281,13 @@ void qmate_spawn_pty_client(struct qmate_session *session)
 	setup_ncurse(slave_pty, "screen-256color");
 
 	qmate_client_pty_init(session);
+
+	/* 明示告知:录制开启时接入方进入即看到提示 */
+	if (record_viewer && !session->readonly) {
+		ssh_echo(client, RECORD_NOTICE_STR);
+		qmate_info("viewer command recording enabled ip=%s",
+		    client->ip_address);
+	}
 
 	/* the unused session->websocket_fd will get closed automatically */
 	close_fds_except((int[]){STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO,

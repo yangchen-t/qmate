@@ -17,8 +17,10 @@
  */
 
 #include <sys/types.h>
+#include <sys/time.h>
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,9 +33,13 @@
 FILE *log_file;
 
 static void	log_event_cb(int, const char *);
-static void	log_vwrite(const char *, va_list);
+static void	log_vwrite(int, const char *, va_list);
+static const char *log_level_name(int);
 
 static int log_level;
+static int log_identity_set;
+static char log_session_id[9];
+static char *log_exit_reason;
 char *log_prefix;
 
 static void
@@ -59,7 +65,7 @@ log_get_level(void)
 void init_logging(int _log_level)
 {
 	log_level = _log_level;
-	log_prefix = xstrdup("");
+	set_log_prefix("[server] server ");
 
 	log_file = fdopen(dup(STDERR_FILENO), "a");
 	if (!log_file)
@@ -74,13 +80,69 @@ void set_log_prefix(char *_log_prefix)
 	log_prefix = xstrdup(_log_prefix);
 }
 
-/* Write a log message. */
-__attribute__((__format__(__printf__, 1, 0)))
-static void
-log_vwrite(const char *msg, va_list ap)
+/* Derive a stable 8-hex session ID from the token. No crypto dependency:
+ * FNV-1a 32-bit is enough to keep concurrent sessions distinguishable in logs,
+ * and the same token always maps to the same tag across daemon/viewer processes.
+ * The identity is set once per process: a later rename must not drift the tag. */
+int
+set_log_identity(const char *token, const char *role)
 {
-	char		*fmt, *out;
+	uint32_t h = 2166136261u;
+	const unsigned char *p;
+	char prefix[64];
+
+	if (log_identity_set)
+		return 0;
+
+	for (p = (const unsigned char *)token; *p; p++) {
+		h ^= *p;
+		h *= 16777619u;
+	}
+	snprintf(log_session_id, sizeof log_session_id, "%08x", h);
+	snprintf(prefix, sizeof prefix, "[%s] %-6s ", log_session_id,
+	    role ? role : "server");
+	set_log_prefix(prefix);
+	log_identity_set = 1;
+	return 1;
+}
+
+const char *
+log_get_session_id(void)
+{
+	return log_session_id;
+}
+
+void
+log_set_exit_reason(const char *reason)
+{
+	free(log_exit_reason);
+	log_exit_reason = xstrdup(reason);
+}
+
+const char *
+log_get_exit_reason(void)
+{
+	return log_exit_reason ? log_exit_reason : "normal";
+}
+
+static const char *
+log_level_name(int level)
+{
+	if (level <= 0)
+		return "ERROR";
+	if (level == 1)
+		return "INFO";
+	return "DEBUG";
+}
+
+/* Write a log message. */
+__attribute__((__format__(__printf__, 2, 0)))
+static void
+log_vwrite(int level, const char *msg, va_list ap)
+{
+	char		*fmt, *out, ts[32];
 	struct timeval	 tv;
+	struct tm	 tm;
 
 	if (log_file == NULL)
 		return;
@@ -90,7 +152,16 @@ log_vwrite(const char *msg, va_list ap)
 	if (stravis(&out, fmt, VIS_OCTAL|VIS_CSTYLE|VIS_TAB|VIS_NL) == -1)
 		exit(1);
 
-	if (fprintf(log_file, "%s%s\n", log_prefix, out) == -1)
+	/* Self-contained timestamp: useful even when logs are exported to a
+	 * file without journald's own prefixes. */
+	gettimeofday(&tv, NULL);
+	gmtime_r(&tv.tv_sec, &tm);
+	snprintf(ts, sizeof ts, "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+	    tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+	    tm.tm_min, tm.tm_sec, (long)tv.tv_usec / 1000);
+
+	if (fprintf(log_file, "%s %-5s %s%s\n", ts, log_level_name(level),
+	    log_prefix, out) == -1)
 		exit(1);
 
 	fflush(log_file);
@@ -108,7 +179,7 @@ log_emit(int level, const char *msg, ...)
 		return;
 
 	va_start(ap, msg);
-	log_vwrite(msg, ap);
+	log_vwrite(level, msg, ap);
 	va_end(ap);
 }
 
@@ -124,7 +195,8 @@ fatal(const char *msg, ...)
 	if (asprintf(&fmt, "fatal: %s: %s", msg, strerror(errno)) == -1)
 		exit(1);
 	msg = fmt;
-	log_vwrite(msg, ap);
+	log_set_exit_reason("fatal");
+	log_vwrite(0, msg, ap);
 	exit(1);
 }
 
@@ -140,6 +212,7 @@ fatalx(const char *msg, ...)
 	if (asprintf(&fmt, "fatal: %s", msg) == -1)
 		exit(1);
 	msg = fmt;
-	log_vwrite(msg, ap);
+	log_set_exit_reason("fatal");
+	log_vwrite(0, msg, ap);
 	exit(1);
 }

@@ -190,6 +190,7 @@ dist_qmate_ssh_server_SOURCES = \
 	src/qmate-ssh-client-pty.c \
 	src/qmate-ssh-daemon.c \
 	src/qmate-ssh-exec.c \
+	src/qmate-file.c \
 	src/qmate-ssh-latency.c \
 	src/qmate-ssh-server.c \
 	src/qmate-websocket.c \
